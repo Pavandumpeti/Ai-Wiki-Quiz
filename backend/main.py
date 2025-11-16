@@ -2,14 +2,20 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, HttpUrl
 from typing import List, Optional
-import mysql.connector
-from mysql.connector import Error
 import requests
 from bs4 import BeautifulSoup
 import google.generativeai as genai
 import json
 from datetime import datetime
 import re
+
+# Import SQLite database module
+from db_sqlite import (
+    init_sqlite_database,
+    save_quiz_sqlite,
+    get_quiz_sqlite,
+    get_all_quizzes_sqlite
+)
 
 # Initialize FastAPI
 app = FastAPI(title="Wikipedia Quiz Generator API")
@@ -26,14 +32,6 @@ app.add_middleware(
 # Configure Gemini API
 GEMINI_API_KEY = "AIzaSyB9HkbYE8gzUGkAmvZPRXBsDnnuWrHA37k"
 genai.configure(api_key=GEMINI_API_KEY)
-
-# MySQL Database Configuration
-DB_CONFIG = {
-    'host': 'localhost',
-    'user': 'quiz_user',
-    'password': 'quiz_password_123',  # Change this
-    'database': 'wiki_quiz_db'
-}
 
 # Pydantic Models
 class WikiURLRequest(BaseModel):
@@ -61,63 +59,6 @@ class QuizHistoryItem(BaseModel):
     article_title: str
     question_count: int
     created_at: str
-
-# Database Functions
-def get_db_connection():
-    """Create database connection"""
-    try:
-        connection = mysql.connector.connect(**DB_CONFIG)
-        return connection
-    except Error as e:
-        print(f"Error connecting to MySQL: {e}")
-        raise HTTPException(status_code=500, detail="Database connection failed")
-
-def init_database():
-    """Initialize database and create tables"""
-    try:
-        connection = mysql.connector.connect(
-            host=DB_CONFIG['host'],
-            user=DB_CONFIG['user'],
-            password=DB_CONFIG['password']
-        )
-        cursor = connection.cursor()
-        
-        # Create database if not exists
-        cursor.execute(f"CREATE DATABASE IF NOT EXISTS {DB_CONFIG['database']}")
-        cursor.execute(f"USE {DB_CONFIG['database']}")
-        
-        # Create quizzes table
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS quizzes (
-                id INT AUTO_INCREMENT PRIMARY KEY,
-                url VARCHAR(500) NOT NULL,
-                article_title VARCHAR(500) NOT NULL,
-                article_summary TEXT,
-                related_topics JSON,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        
-        # Create questions table
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS questions (
-                id INT AUTO_INCREMENT PRIMARY KEY,
-                quiz_id INT NOT NULL,
-                question_text TEXT NOT NULL,
-                options JSON NOT NULL,
-                correct_answer VARCHAR(10) NOT NULL,
-                explanation TEXT,
-                difficulty VARCHAR(20),
-                FOREIGN KEY (quiz_id) REFERENCES quizzes(id) ON DELETE CASCADE
-            )
-        """)
-        
-        connection.commit()
-        cursor.close()
-        connection.close()
-        print("Database initialized successfully")
-    except Error as e:
-        print(f"Error initializing database: {e}")
 
 # Scraping Functions
 def scrape_wikipedia(url: str):
@@ -243,133 +184,15 @@ Generate the quiz now:"""
         print(f"Gemini API error: {e}")
         raise HTTPException(status_code=500, detail=f"Quiz generation failed: {str(e)}")
 
-# Database Operations
-def save_quiz_to_db(url: str, article_data: dict, quiz_data: dict):
-    """Save quiz to database"""
-    try:
-        connection = get_db_connection()
-        cursor = connection.cursor()
-        
-        # Insert quiz
-        cursor.execute("""
-            INSERT INTO quizzes (url, article_title, article_summary, related_topics)
-            VALUES (%s, %s, %s, %s)
-        """, (
-            url,
-            article_data['title'],
-            article_data['summary'],
-            json.dumps(quiz_data.get('related_topics', []))
-        ))
-        
-        quiz_id = cursor.lastrowid
-        
-        # Insert questions
-        for question in quiz_data['questions']:
-            cursor.execute("""
-                INSERT INTO questions (quiz_id, question_text, options, correct_answer, explanation, difficulty)
-                VALUES (%s, %s, %s, %s, %s, %s)
-            """, (
-                quiz_id,
-                question['question'],
-                json.dumps(question['options']),
-                question['correct_answer'],
-                question['explanation'],
-                question['difficulty']
-            ))
-        
-        connection.commit()
-        cursor.close()
-        connection.close()
-        
-        return quiz_id
-    except Error as e:
-        print(f"Database error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to save quiz")
-
-def get_quiz_from_db(quiz_id: int):
-    """Retrieve quiz from database"""
-    try:
-        connection = get_db_connection()
-        cursor = connection.cursor(dictionary=True)
-        
-        # Get quiz info
-        cursor.execute("SELECT * FROM quizzes WHERE id = %s", (quiz_id,))
-        quiz = cursor.fetchone()
-        
-        if not quiz:
-            raise HTTPException(status_code=404, detail="Quiz not found")
-        
-        # Get questions
-        cursor.execute("SELECT * FROM questions WHERE quiz_id = %s", (quiz_id,))
-        questions = cursor.fetchall()
-        
-        cursor.close()
-        connection.close()
-        
-        # Format response
-        return {
-            'id': quiz['id'],
-            'url': quiz['url'],
-            'article_title': quiz['article_title'],
-            'article_summary': quiz['article_summary'],
-            'questions': [
-                {
-                    'question': q['question_text'],
-                    'options': json.loads(q['options']),
-                    'correct_answer': q['correct_answer'],
-                    'explanation': q['explanation'],
-                    'difficulty': q['difficulty']
-                }
-                for q in questions
-            ],
-            'related_topics': json.loads(quiz['related_topics']),
-            'created_at': quiz['created_at'].isoformat()
-        }
-    except Error as e:
-        print(f"Database error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to retrieve quiz")
-
-def get_all_quizzes_from_db():
-    """Get all quizzes from database"""
-    try:
-        connection = get_db_connection()
-        cursor = connection.cursor(dictionary=True)
-        
-        cursor.execute("""
-            SELECT q.id, q.url, q.article_title, q.created_at, COUNT(qs.id) as question_count
-            FROM quizzes q
-            LEFT JOIN questions qs ON q.id = qs.quiz_id
-            GROUP BY q.id
-            ORDER BY q.created_at DESC
-        """)
-        
-        quizzes = cursor.fetchall()
-        cursor.close()
-        connection.close()
-        
-        return [
-            {
-                'id': q['id'],
-                'url': q['url'],
-                'article_title': q['article_title'],
-                'question_count': q['question_count'],
-                'created_at': q['created_at'].isoformat()
-            }
-            for q in quizzes
-        ]
-    except Error as e:
-        print(f"Database error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to retrieve quizzes")
-
 # API Endpoints
 @app.on_event("startup")
 async def startup_event():
     """Initialize database on startup"""
-    init_database()
+    init_sqlite_database()
 
 @app.get("/")
 async def root():
-    return {"message": "Wikipedia Quiz Generator API", "status": "active"}
+    return {"message": "Wikipedia Quiz Generator API", "status": "active", "database": "SQLite"}
 
 @app.post("/generate-quiz", response_model=QuizResponse)
 async def generate_quiz(request: WikiURLRequest):
@@ -382,7 +205,7 @@ async def generate_quiz(request: WikiURLRequest):
         quiz_data = generate_quiz_with_gemini(article_data)
         
         # Save to database
-        quiz_id = save_quiz_to_db(request.url, article_data, quiz_data)
+        quiz_id = save_quiz_sqlite(request.url, article_data, quiz_data)
         
         # Return response
         return {
@@ -403,12 +226,18 @@ async def generate_quiz(request: WikiURLRequest):
 @app.get("/quizzes", response_model=List[QuizHistoryItem])
 async def get_quizzes():
     """Get all quizzes"""
-    return get_all_quizzes_from_db()
+    quizzes = get_all_quizzes_sqlite()
+    if not quizzes:
+        return []
+    return quizzes
 
 @app.get("/quiz/{quiz_id}", response_model=QuizResponse)
 async def get_quiz(quiz_id: int):
     """Get specific quiz by ID"""
-    return get_quiz_from_db(quiz_id)
+    quiz = get_quiz_sqlite(quiz_id)
+    if not quiz:
+        raise HTTPException(status_code=404, detail="Quiz not found")
+    return quiz
 
 if __name__ == "__main__":
     import uvicorn
